@@ -1,0 +1,30 @@
+{
+  "project_info": {
+    "project_number": "406764267859",
+    "firebase_url": "https://estacionamientoiot-fccbe-default-rtdb.firebaseio.com",
+    "project_id": "estacionamientoiot-fccbe",
+    "storage_bucket": "estacionamientoiot-fccbe.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:406764267859:android:bc24c401319a31487ed9a6",
+        "android_client_info": {
+          "package_name": "com.inacap.estacionamientoiot"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA7wjrAn4Zppw4vK5Qu0lJYugJvh2aACDI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
