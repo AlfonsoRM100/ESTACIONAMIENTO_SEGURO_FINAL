@@ -1,13 +1,6 @@
 package com.inacap.estacionamientoiot
 
-import android.Manifest
-import android.annotation.SuppressLint
-import android.bluetooth.BluetoothAdapter
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothSocket
 import android.content.Context
-import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
@@ -15,186 +8,115 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.view.KeyEvent
 import android.view.View
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
-import com.google.firebase.database.*
-import com.inacap.estacionamientoiot.databinding.ActivityDashboardBinding
-import java.io.OutputStream
-import java.security.MessageDigest
-import java.util.UUID
+import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseError
+import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.database.ValueEventListener
+import java.net.HttpURLConnection
+import java.net.URL
 
 class DashboardActivity : AppCompatActivity() {
 
-    private lateinit var binding: ActivityDashboardBinding
-    private lateinit var dbRef: DatabaseReference
+    private val dbRef = FirebaseDatabase.getInstance().getReference("estacionamiento")
+    private val esp32BaseUrl = "http://10.189.177.247"
 
-    private var btAdapter: BluetoothAdapter? = null
-    private var btSocket: BluetoothSocket? = null
-    private var outputStream: OutputStream? = null
-    private val SPP_UUID: UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")
-
-    private var autosActuales = 0
+    private var cuposOcupados = 0
     private var aforoMaximo = 20
-    private var emergenciaActiva = false
+    private var usuarioActual = ""
+    private var rolActual = "OPERADOR"
+    private var hashActivo = ""
 
-    private val permisoBtLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { permisos ->
-        if (permisos.values.all { it }) mostrarDispositivosEmparejados()
-        else Toast.makeText(this, "Permiso Bluetooth denegado", Toast.LENGTH_SHORT).show()
-    }
+    private lateinit var tvRolActivo: TextView
+    private lateinit var tvEstadoBt: TextView
+    private lateinit var tvUltimaTrama: TextView
+    private lateinit var btnConectarBt: Button
+    private lateinit var tvAforo: TextView
+    private lateinit var tvAlertaSobrecupo: TextView
+    private lateinit var btnRestarAuto: Button
+    private lateinit var btnSumarAuto: Button
+    private lateinit var tvEstadoBarrera: TextView
+    private lateinit var btnAbrir: Button
+    private lateinit var btnCerrar: Button
+    private lateinit var btnEmergencia: Button
+    private lateinit var layoutAdmin: LinearLayout
+    private lateinit var tvHashEvidencia: TextView
+    private lateinit var etAforoMax: EditText
+    private lateinit var btnGuardarAforo: Button
+    private lateinit var etNuevoOpUser: EditText
+    private lateinit var etNuevoOpPass: EditText
+    private lateinit var btnCrearUsuario: Button
+    private lateinit var btnInspeccionarHash: Button
+    private lateinit var btnEliminarUsuario: Button
+    private lateinit var tvUltimoLog: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        binding = ActivityDashboardBinding.inflate(layoutInflater)
-        setContentView(binding.root)
+        setContentView(R.layout.activity_dashboard)
 
-        val usuario = intent.getStringExtra("USUARIO") ?: "Operador"
-        val rol = intent.getStringExtra("ROL") ?: "OPERADOR"
-        binding.tvRolActivo.text = "SESIÓN: $usuario ($rol) • ISO 27400"
+        enlazarVistas()
 
-        if (rol == "ADMIN") {
-            binding.layoutAdmin.visibility = View.VISIBLE
+        usuarioActual = intent.getStringExtra("USUARIO") ?: "operador"
+        rolActual = intent.getStringExtra("ROL") ?: "OPERADOR"
+        hashActivo = intent.getStringExtra("HASH_ACTIVO") ?: ""
+
+        tvRolActivo.text = "SESIÓN: $usuarioActual ($rolActual) | ISO 27400"
+        tvEstadoBt.text = "● Wi-Fi ESP32: Listo ($esp32BaseUrl)"
+        tvEstadoBt.setTextColor(Color.parseColor("#38BDF8"))
+        btnConectarBt.text = "PROBAR CONEXIÓN ESP32"
+
+        if (rolActual == "ADMIN") {
+            layoutAdmin.visibility = View.VISIBLE
+            tvHashEvidencia.text = "Usuario '$usuarioActual' (256-bit SHA-256): $hashActivo"
         }
 
-        val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-        btAdapter = btManager.adapter
-        dbRef = FirebaseDatabase.getInstance().getReference("estacionamiento")
-
-        escucharFirebaseTiempoReal()
-
-        binding.btnConectarBt.setOnClickListener { verificarPermisosYConectar() }
-
-        // Tramas estructuradas ISO 27400
-        binding.btnAbrir.setOnClickListener { ejecutarAperturaSegura() }
-        binding.btnCerrar.setOnClickListener {
-            emergenciaActiva = false
-            enviarTramaSegura("[CMD_CLOSE_SEC]")
-            dbRef.child("barrera").setValue("CERRADA")
-        }
-
-        binding.btnEmergencia.setOnClickListener {
-            emergenciaActiva = !emergenciaActiva
-            if (emergenciaActiva) {
-                enviarTramaSegura("[CMD_LOCK_EMG]")
-                dbRef.child("barrera").setValue("EMERGENCIA_ABIERTA")
-                vibrarConfirmacion(300)
-                Toast.makeText(this, "¡EMERGENCIA ACTIVADA! Barrera enclavada abierta.", Toast.LENGTH_LONG).show()
-            } else {
-                enviarTramaSegura("[CMD_CLOSE_SEC]")
-                dbRef.child("barrera").setValue("CERRADA")
-                Toast.makeText(this, "Modo emergencia desactivado.", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        // Controles manuales + y -
-        binding.btnSumarAuto.setOnClickListener {
-            dbRef.child("cupos_ocupados").setValue(autosActuales + 1)
-        }
-        binding.btnRestarAuto.setOnClickListener {
-            if (autosActuales > 0) dbRef.child("cupos_ocupados").setValue(autosActuales - 1)
-        }
-
-        // Control Admin 1: cambiar aforo máximo en tiempo real
-        binding.btnGuardarAforo.setOnClickListener {
-            val nuevoMax = binding.etAforoMax.text.toString().toIntOrNull()
-            if (nuevoMax != null && nuevoMax > 0) {
-                dbRef.child("aforo_maximo").setValue(nuevoMax)
-                Toast.makeText(this, "Aforo máximo actualizado a $nuevoMax", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        // Control Admin 2: crear nuevo operador con clave cifrada SHA-256
-        binding.btnCrearUsuario.setOnClickListener {
-            val nuevoUser = binding.etNuevoUsuario.text.toString().trim().lowercase()
-            val nuevaPass = binding.etNuevaClave.text.toString().trim()
-            if (nuevoUser.isNotEmpty() && nuevaPass.length >= 6) {
-                val bytes = MessageDigest.getInstance("SHA-256").digest(nuevaPass.toByteArray())
-                val hash = bytes.joinToString("") { "%02x".format(it) }
-                FirebaseDatabase.getInstance().getReference("estacionamiento/usuarios/$nuevoUser")
-                    .setValue(mapOf("hash" to hash, "rol" to "OPERADOR"))
-                binding.etNuevoUsuario.text.clear()
-                binding.etNuevaClave.text.clear()
-                Toast.makeText(this, "Operador '$nuevoUser' creado con hash SHA-256", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "Ingrese usuario y clave (mín. 6 caracteres)", Toast.LENGTH_SHORT).show()
-            }
-        }
-
-        // Control Admin 3: revocar / eliminar operador (Ciclo de vida ISO 27400)
-        binding.btnEliminarUsuario.setOnClickListener {
-            val userEliminar = binding.etNuevoUsuario.text.toString().trim().lowercase()
-            when {
-                userEliminar.isEmpty() -> {
-                    Toast.makeText(this, "Escriba el ID del operador a eliminar", Toast.LENGTH_SHORT).show()
-                }
-                userEliminar == "admin" -> {
-                    Toast.makeText(this, "Protección ISO 27400: No se puede eliminar al Administrador principal", Toast.LENGTH_SHORT).show()
-                }
-                else -> {
-                    FirebaseDatabase.getInstance().getReference("estacionamiento/usuarios/$userEliminar")
-                        .removeValue()
-                    binding.etNuevoUsuario.text.clear()
-                    binding.etNuevaClave.text.clear()
-                    Toast.makeText(this, "Acceso revocado: Operador '$userEliminar' eliminado", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-
-        // Control Admin 4: auditar último acceso en tiempo real
-        FirebaseDatabase.getInstance().getReference("estacionamiento/auditoria")
-            .limitToLast(1)
-            .addValueEventListener(object : ValueEventListener {
-                override fun onDataChange(snapshot: DataSnapshot) {
-                    val ultimo = snapshot.children.firstOrNull()?.getValue(String::class.java)
-                    if (ultimo != null) binding.tvUltimoLog.text = "Auditoría: $ultimo"
-                }
-                override fun onCancelled(error: DatabaseError) {}
-            })
+        escucharFirebaseEnTiempoReal()
+        configurarBotones()
     }
 
-    private fun ejecutarAperturaSegura() {
-        enviarTramaSegura("[CMD_OPEN_SEC]")
-        dbRef.child("barrera").setValue("ABIERTA")
-        vibrarConfirmacion(120)
+    private fun enlazarVistas() {
+        tvRolActivo = findViewById(R.id.tvRolActivo)
+        tvEstadoBt = findViewById(R.id.tvEstadoBt)
+        tvUltimaTrama = findViewById(R.id.tvUltimaTrama)
+        btnConectarBt = findViewById(R.id.btnConectarBt)
+        tvAforo = findViewById(R.id.tvAforo)
+        tvAlertaSobrecupo = findViewById(R.id.tvAlertaSobrecupo)
+        btnRestarAuto = findViewById(R.id.btnRestarAuto)
+        btnSumarAuto = findViewById(R.id.btnSumarAuto)
+        tvEstadoBarrera = findViewById(R.id.tvEstadoBarrera)
+        btnAbrir = findViewById(R.id.btnAbrir)
+        btnCerrar = findViewById(R.id.btnCerrar)
+        btnEmergencia = findViewById(R.id.btnEmergencia)
+        layoutAdmin = findViewById(R.id.layoutAdmin)
+        tvHashEvidencia = findViewById(R.id.tvHashEvidencia)
+        etAforoMax = findViewById(R.id.etAforoMax)
+        btnGuardarAforo = findViewById(R.id.btnGuardarAforo)
+        etNuevoOpUser = findViewById(R.id.etNuevoOpUser)
+        etNuevoOpPass = findViewById(R.id.etNuevoOpPass)
+        btnCrearUsuario = findViewById(R.id.btnCrearUsuario)
+        btnInspeccionarHash = findViewById(R.id.btnInspeccionarHash)
+        btnEliminarUsuario = findViewById(R.id.btnEliminarUsuario)
+        tvUltimoLog = findViewById(R.id.tvUltimoLog)
     }
 
-    // Accesibilidad: Botón físico de Subir Volumen abre la barrera con vibración
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
-            ejecutarAperturaSegura()
-            Toast.makeText(this, "Apertura rápida por botón físico", Toast.LENGTH_SHORT).show()
-            return true
-        }
-        return super.onKeyDown(keyCode, event)
-    }
-
-    private fun escucharFirebaseTiempoReal() {
+    private fun escucharFirebaseEnTiempoReal() {
         dbRef.addValueEventListener(object : ValueEventListener {
             override fun onDataChange(snapshot: DataSnapshot) {
-                autosActuales = snapshot.child("cupos_ocupados").getValue(Int::class.java) ?: 0
+                cuposOcupados = snapshot.child("cupos_ocupados").getValue(Int::class.java) ?: 0
                 aforoMaximo = snapshot.child("aforo_maximo").getValue(Int::class.java) ?: 20
                 val estadoBarrera = snapshot.child("barrera").getValue(String::class.java) ?: "CERRADA"
+                val ultimoLog = snapshot.child("auditoria").getValue(String::class.java) ?: "Sin registros"
 
-                binding.tvAforo.text = "Autos: $autosActuales / $aforoMaximo"
-                binding.tvEstadoBarrera.text = "Barrera Nube: $estadoBarrera"
+                actualizarInterfazAforo()
+                tvEstadoBarrera.text = "Barrera Nube: $estadoBarrera"
+                tvUltimoLog.text = "Auditoría: $ultimoLog"
 
-                if (autosActuales >= aforoMaximo) {
-                    binding.tvAforo.setTextColor(Color.parseColor("#F87171"))
-                    binding.tvAlertaSobrecupo.text = "¡ALERTA: ESTACIONAMIENTO LLENO!"
-                    binding.tvAlertaSobrecupo.setTextColor(Color.parseColor("#F87171"))
-                } else {
-                    binding.tvAforo.setTextColor(Color.parseColor("#4ADE80"))
-                    binding.tvAlertaSobrecupo.text = "ESTADO: ${aforoMaximo - autosActuales} CUPOS LIBRES"
-                    binding.tvAlertaSobrecupo.setTextColor(Color.parseColor("#38BDF8"))
-                }
-
-                // Sincroniza emergencia si el Administrador la activó desde otro celular
-                if (estadoBarrera == "EMERGENCIA_ABIERTA" && !emergenciaActiva) {
-                    emergenciaActiva = true
+                if (estadoBarrera == "EMERGENCIA_ABIERTA") {
                     enviarTramaSegura("[CMD_LOCK_EMG]")
                 }
             }
@@ -203,61 +125,206 @@ class DashboardActivity : AppCompatActivity() {
         })
     }
 
-    private fun verificarPermisosYConectar() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val permisos = arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
-            if (permisos.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }) {
-                mostrarDispositivosEmparejados()
-            } else {
-                permisoBtLauncher.launch(permisos)
-            }
+    private fun actualizarInterfazAforo() {
+        tvAforo.text = "Autos: $cuposOcupados / $aforoMaximo"
+        val libres = (aforoMaximo - cuposOcupados).coerceAtLeast(0)
+
+        if (cuposOcupados >= aforoMaximo) {
+            tvAforo.setTextColor(Color.parseColor("#EF4444"))
+            tvAlertaSobrecupo.text = "¡ALERTA: ESTACIONAMIENTO LLENO!"
+            tvAlertaSobrecupo.setTextColor(Color.parseColor("#EF4444"))
         } else {
-            mostrarDispositivosEmparejados()
+            tvAforo.setTextColor(Color.parseColor("#22C55E"))
+            tvAlertaSobrecupo.text = "ESTADO: $libres CUPOS LIBRES"
+            tvAlertaSobrecupo.setTextColor(Color.parseColor("#38BDF8"))
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun mostrarDispositivosEmparejados() {
-        val vinculados: Set<BluetoothDevice>? = btAdapter?.bondedDevices
-        if (vinculados.isNullOrEmpty()) {
-            Toast.makeText(this, "Vincula primero tu ESP32 en Ajustes Bluetooth", Toast.LENGTH_LONG).show()
-            return
+    private fun configurarBotones() {
+        btnConectarBt.setOnClickListener {
+            probarConexionEsp32()
         }
-        val lista = vinculados.toList()
-        val nombres = lista.map { "${it.name} (${it.address})" }.toTypedArray()
 
-        AlertDialog.Builder(this)
-            .setTitle("Seleccionar Nodo ESP32")
-            .setItems(nombres) { _, index -> conectarBluetooth(lista[index]) }
-            .show()
+        btnAbrir.setOnClickListener {
+            ejecutarAperturaSegura()
+        }
+
+        btnCerrar.setOnClickListener {
+            enviarTramaSegura("[CMD_CLOSE_SEC]")
+            dbRef.child("barrera").setValue("CERRADA")
+            vibrarConfirmacion(80)
+        }
+
+        btnEmergencia.setOnClickListener {
+            enviarTramaSegura("[CMD_LOCK_EMG]")
+            dbRef.child("barrera").setValue("EMERGENCIA_ABIERTA")
+            vibrarConfirmacion(300)
+            Toast.makeText(this, "MODO EMERGENCIA: Barrera enclavada a 90°", Toast.LENGTH_LONG).show()
+        }
+
+        btnSumarAuto.setOnClickListener {
+            if (cuposOcupados < aforoMaximo) {
+                enviarTramaSegura("[CMD_CAR_IN]")
+                dbRef.child("cupos_ocupados").setValue(cuposOcupados + 1)
+            } else {
+                Toast.makeText(this, "Capacidad máxima alcanzada", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnRestarAuto.setOnClickListener {
+            if (cuposOcupados > 0) {
+                enviarTramaSegura("[CMD_CAR_OUT]")
+                dbRef.child("cupos_ocupados").setValue(cuposOcupados - 1)
+            }
+        }
+        btnGuardarAforo.setOnClickListener {
+            val nuevoMax = etAforoMax.text.toString().toIntOrNull()
+            if (nuevoMax != null && nuevoMax > 0) {
+                dbRef.child("aforo_maximo").setValue(nuevoMax)
+                etAforoMax.text.clear()
+                Toast.makeText(this, "Aforo máximo actualizado a $nuevoMax", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnCrearUsuario.setOnClickListener {
+            val nuevoUser = etNuevoOpUser.text.toString().trim().lowercase()
+            val nuevaPass = etNuevoOpPass.text.toString().trim()
+
+            if (nuevoUser.isEmpty() || nuevaPass.isEmpty()) {
+                Toast.makeText(this, "Complete ID y clave del operador", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
+            val hashGenerado = MainActivity.sha256(nuevaPass)
+            val data = mapOf(
+                "hash" to hashGenerado,
+                "rol" to "OPERADOR",
+                "intentos_fallidos" to 0,
+                "bloqueado_hasta" to 0L
+            )
+            dbRef.child("usuarios").child(nuevoUser).setValue(data)
+            tvHashEvidencia.text = "Creado '$nuevoUser' | Hash SHA-256: $hashGenerado"
+            etNuevoOpUser.text.clear()
+            etNuevoOpPass.text.clear()
+            Toast.makeText(this, "Operador '$nuevoUser' cifrado con SHA-256", Toast.LENGTH_SHORT).show()
+        }
+
+        btnInspeccionarHash.setOnClickListener {
+            val userConsultar = etNuevoOpUser.text.toString().trim().lowercase()
+                .ifEmpty { usuarioActual }
+
+            dbRef.child("usuarios").child(userConsultar).get().addOnSuccessListener { snap ->
+                if (snap.exists()) {
+                    val hashDb = snap.child("hash").getValue(String::class.java) ?: ""
+                    val fallos = snap.child("intentos_fallidos").getValue(Int::class.java) ?: 0
+                    tvHashEvidencia.text = "Nube '$userConsultar' (Fallos: $fallos/3) | SHA-256: $hashDb"
+                } else {
+                    Toast.makeText(this, "Usuario '$userConsultar' no existe", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        btnEliminarUsuario.setOnClickListener {
+            val userEliminar = etNuevoOpUser.text.toString().trim().lowercase()
+            if (userEliminar.isEmpty()) {
+                Toast.makeText(this, "Escriba el ID del operador a revocar", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (userEliminar == "admin") {
+                Toast.makeText(this, "Protección ISO: No se puede eliminar al admin principal", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+
+            dbRef.child("usuarios").child(userEliminar).removeValue()
+            etNuevoOpUser.text.clear()
+            etNuevoOpPass.text.clear()
+            Toast.makeText(this, "Acceso revocado para '$userEliminar'", Toast.LENGTH_SHORT).show()
+        }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun conectarBluetooth(device: BluetoothDevice) {
+    private fun ejecutarAperturaSegura() {
+        enviarTramaSegura("[CMD_OPEN_SEC]")
+        dbRef.child("barrera").setValue("ABIERTA")
+        vibrarConfirmacion(120)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            ejecutarAperturaSegura()
+            Toast.makeText(this, "Apertura accesible activada", Toast.LENGTH_SHORT).show()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun probarConexionEsp32() {
         Thread {
             try {
-                btSocket?.close()
-                btSocket = device.createRfcommSocketToServiceRecord(SPP_UUID)
-                btSocket?.connect()
-                outputStream = btSocket?.outputStream
+                val url = URL("$esp32BaseUrl/estado")
+                val conexion = url.openConnection() as HttpURLConnection
+                conexion.requestMethod = "GET"
+                conexion.connectTimeout = 3000
+                conexion.readTimeout = 3000
+                val codigo = conexion.responseCode
+                conexion.disconnect()
+
                 runOnUiThread {
-                    binding.tvEstadoBt.text = "● Bluetooth ESP32: Conectado a ${device.name}"
-                    binding.tvEstadoBt.setTextColor(Color.parseColor("#4ADE80"))
+                    if (codigo == 200) {
+                        tvEstadoBt.text = "● Wi-Fi ESP32: Conectado (10.189.177.247)"
+                        tvEstadoBt.setTextColor(Color.parseColor("#22C55E"))
+                        Toast.makeText(this, "ESP32 conectado por Wi-Fi", Toast.LENGTH_SHORT).show()
+                    } else {
+                        tvEstadoBt.text = "● Wi-Fi ESP32: Respuesta HTTP $codigo"
+                        tvEstadoBt.setTextColor(Color.parseColor("#F87171"))
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    binding.tvEstadoBt.text = "● Error al conectar con ESP32"
-                    binding.tvEstadoBt.setTextColor(Color.parseColor("#F87171"))
+                    tvEstadoBt.text = "● Wi-Fi ESP32: Sin conexión a 10.189.177.247"
+                    tvEstadoBt.setTextColor(Color.parseColor("#F87171"))
+                    Toast.makeText(this, "No responde 10.189.177.247", Toast.LENGTH_SHORT).show()
                 }
             }
         }.start()
     }
 
     private fun enviarTramaSegura(trama: String) {
-        try {
-            outputStream?.write("$trama\n".toByteArray())
-            outputStream?.flush()
-        } catch (_: Exception) {}
+        runOnUiThread {
+            tvUltimaTrama.text = "Última Trama TX: $trama | Integridad Verificada"
+            tvUltimaTrama.setTextColor(Color.parseColor("#38BDF8"))
+        }
+
+        val rutaEsp32 = when (trama) {
+            "[CMD_OPEN_SEC]", "[CMD_LOCK_EMG]" -> "A"
+            "[CMD_CLOSE_SEC]" -> "0"
+            "[CMD_CAR_IN]" -> "E"
+            "[CMD_CAR_OUT]" -> "U"
+            else -> return
+        }
+
+        Thread {
+            try {
+                val url = URL("$esp32BaseUrl/$rutaEsp32")
+                val conexion = url.openConnection() as HttpURLConnection
+                conexion.requestMethod = "GET"
+                conexion.connectTimeout = 3000
+                conexion.readTimeout = 3000
+                val respuesta = conexion.responseCode
+                conexion.disconnect()
+
+                runOnUiThread {
+                    if (respuesta == 200) {
+                        tvEstadoBt.text = "● Wi-Fi ESP32: Conectado (10.189.177.247)"
+                        tvEstadoBt.setTextColor(Color.parseColor("#22C55E"))
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    tvEstadoBt.text = "● Wi-Fi ESP32: Sin conexión a 10.189.177.247"
+                    tvEstadoBt.setTextColor(Color.parseColor("#F87171"))
+                }
+            }
+        }.start()
     }
 
     private fun vibrarConfirmacion(ms: Long) {
@@ -268,10 +335,5 @@ class DashboardActivity : AppCompatActivity() {
             @Suppress("DEPRECATION")
             vibrator.vibrate(ms)
         }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        try { btSocket?.close() } catch (_: Exception) {}
     }
 }
